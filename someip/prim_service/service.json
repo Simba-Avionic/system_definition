@@ -17,6 +17,17 @@
                             "type":"bool"
                         }
                     }
+                },
+                "ClearFired":{
+                    "id":5,
+                    "data_structure":{
+                        "in": {
+                            "type":"void"
+                        },
+                        "out":{
+                            "type":"bool"
+                        }
+                    }
                 }
             },
             "events":{
