@@ -1,0 +1,33 @@
+name: Verify srp-app
+
+# srp-app generates its backend and UI from someip/. On every PR and master push that changes it, this
+# builds srp-app from github.sha (for a PR, the PR merged into master; for a push, the pushed commit)
+# and runs srp-app's whole CI (generation, unit, integration, Flutter and browser end-to-end tests),
+# so the result shows as a check here before the change merges.
+# It needs no secret: srp-app's CI is a public reusable workflow and only reads both repositories.
+#
+# srp-app's generator is not on its master yet. Once srp-app PR 18 merges, pin the workflow to
+# `@master` and drop `srp_app_ref`, which must name the same branch until then.
+on:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - 'someip/**'
+      - '.github/workflows/verify-srp-app.yaml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'someip/**'
+      - '.github/workflows/verify-srp-app.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  srp-app:
+    uses: Simba-Avionic/srp-app/.github/workflows/ci.yml@feat/generate-from-system-definition
+    with:
+      definition_sha: ${{ github.sha }}
+      srp_app_ref: feat/generate-from-system-definition
