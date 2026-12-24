@@ -1,0 +1,204 @@
+name: Deliver to srp-app
+
+# Optional, and off until the SRP_APP_TOKEN secret is set (setup: srp-app docs/codegen.md, CI). With
+# it, every PR here that changes someip/ gets a matching srp-app PR from the branch
+# bot/system-definition-pr-<number>: regenerated from this PR's head commit on every push, from its
+# merge commit once it is merged, and closed with its branch when this PR is closed unmerged. One
+# comment here links to it. It never merges anything. Without the secret it ends green with a notice.
+#
+# A workflow of its own rather than a job in verify-srp-app.yaml: it needs the closed event, write
+# access to comment here and runs serialised per PR, and the check needs none of those.
+on:
+  pull_request:
+    branches:
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - closed
+    paths:
+      - 'someip/**'
+      - '.github/workflows/deliver-srp-app.yaml'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: deliver-srp-app-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  SRP_APP_REPO: Simba-Avionic/srp-app
+  # The srp-app branch to build on and open the PR against; same as srp_app_ref in
+  # verify-srp-app.yaml, and master once srp-app PR 18 merges.
+  SRP_APP_REF: feat/generate-from-system-definition
+  BRANCH: bot/system-definition-pr-${{ github.event.pull_request.number }}
+  BOT_NAME: github-actions[bot]
+  BOT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+  GENERATED_PATHS: system_definition generated desktop/lib/generated
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  deliver:
+    name: Deliver to srp-app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # `secrets` cannot be used in a job-level `if`, so this step decides what the run does.
+      - name: Decide what to do
+        id: plan
+        env:
+          SRP_APP_TOKEN: ${{ secrets.SRP_APP_TOKEN }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPOSITORY: ${{ github.repository }}
+          ACTION: ${{ github.event.action }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          if [ "$HEAD_REPO" != "$REPOSITORY" ]; then
+            echo "::notice::Not delivered to srp-app: PRs from forks get no secrets. A maintainer can run srp-app's regenerate workflow with this PR's commit instead (see the Verify srp-app run summary)."
+            echo "mode=off" >> "$GITHUB_OUTPUT"
+          elif [ -z "$SRP_APP_TOKEN" ]; then
+            echo "::notice::Delivery to srp-app is off. To get an srp-app PR for every definition PR, add the SRP_APP_TOKEN secret as described in srp-app's docs/codegen.md (CI)."
+            echo "mode=off" >> "$GITHUB_OUTPUT"
+          elif [ "$ACTION" = closed ] && [ "$MERGED" != true ]; then
+            echo "mode=close" >> "$GITHUB_OUTPUT"
+          elif [ "$ACTION" = closed ]; then
+            echo "mode=deliver" >> "$GITHUB_OUTPUT"
+            echo "sha=$MERGE_SHA" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=deliver" >> "$GITHUB_OUTPUT"
+            echo "sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Close the srp-app PR and delete its branch
+        if: steps.plan.outputs.mode == 'close'
+        env:
+          GH_TOKEN: ${{ secrets.SRP_APP_TOKEN }}
+          DEFINITION_PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          number=$(gh pr list --repo "$SRP_APP_REPO" --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr close "$number" --repo "$SRP_APP_REPO" --comment "Closed because $DEFINITION_PR_URL was closed without merging."
+          fi
+          if gh api "repos/$SRP_APP_REPO/branches/$BRANCH" --silent 2>/dev/null; then
+            gh api --method DELETE "repos/$SRP_APP_REPO/git/refs/heads/$BRANCH" --silent
+          fi
+
+      - name: Checkout srp-app
+        if: steps.plan.outputs.mode == 'deliver'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRP_APP_REPO }}
+          ref: ${{ env.SRP_APP_REF }}
+          token: ${{ secrets.SRP_APP_TOKEN }}
+          path: srp-app
+          submodules: true
+
+      - name: Move system_definition to this PR and regenerate
+        if: steps.plan.outputs.mode == 'deliver'
+        uses: ./srp-app/.github/actions/use-definition
+        with:
+          definition-sha: ${{ steps.plan.outputs.sha }}
+          path: srp-app
+
+      # Sets ready=true once the branch holds this definition, whether this run pushed it or an
+      # earlier one did, so a re-run after a failed PR or comment step finishes the job.
+      - name: Push the branch
+        id: push
+        if: steps.plan.outputs.mode == 'deliver'
+        working-directory: srp-app
+        env:
+          SHA: ${{ steps.plan.outputs.sha }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git add -- $GENERATED_PATHS
+          if git diff --cached --quiet; then
+            echo "::notice::srp-app's $SRP_APP_REF already matches this definition; nothing to deliver."
+            exit 0
+          fi
+          subject="chore: regenerate from system_definition PR #$NUMBER"
+          git -c user.name="$BOT_NAME" -c user.email="$BOT_EMAIL" commit --quiet -m "$subject (${SHA:0:7})"
+          remote_tip=$(git ls-remote --heads origin "refs/heads/$BRANCH" | cut -f1)
+          if [ -n "$remote_tip" ]; then
+            git fetch --quiet --depth 1 origin "$remote_tip"
+            if [ "$(git rev-parse "$remote_tip^{tree}")" = "$(git rev-parse "HEAD^{tree}")" ]; then
+              echo "$BRANCH is already up to date."
+              echo "ready=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Every run replaces the branch with one bot commit on top of $SRP_APP_REF, so a tip that
+            # is not such a commit is someone's work, which the push would throw away.
+            case "$(git log -1 --format='%ce %s' "$remote_tip")" in
+              "$BOT_EMAIL $subject ("*) ;;
+              *)
+                echo "::error::The tip of $BRANCH in srp-app is not this workflow's commit; move that work elsewhere or delete the branch, then re-run"
+                exit 1
+                ;;
+            esac
+          fi
+          git push --force-with-lease="refs/heads/$BRANCH:$remote_tip" origin "HEAD:refs/heads/$BRANCH"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the srp-app PR
+        id: pr
+        if: steps.push.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.SRP_APP_TOKEN }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          MERGED: ${{ github.event.pull_request.merged }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          DEFINITION_PR_URL: ${{ github.event.pull_request.html_url }}
+          DEFINITION_PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [ "$MERGED" = true ]; then
+            state="It was merged; this branch is built from the merge commit on system_definition's master. Merge this PR when CI passes."
+          else
+            state="It is not merged yet. Do not merge this PR until it is; every push there rebuilds this branch."
+          fi
+          title="Regenerate from system_definition #$NUMBER: $DEFINITION_PR_TITLE"
+          body="Generated from system_definition PR $DEFINITION_PR_URL at commit \`$SHA\` by its \"Deliver to srp-app\" workflow. $state
+
+          Review the diff of \`generated/system.json\`, which is the interface change. Do not push to \`$BRANCH\`: the workflow rebuilds it."
+          # One line per open PR: number, url, then title and body in base64 so they stay on that line.
+          pr=$(gh pr list --repo "$SRP_APP_REPO" --head "$BRANCH" --state open --json number,url,title,body \
+            --jq '.[0] | select(. != null) | "\(.number) \(.url) \(.title | @base64) \(.body | @base64)"')
+          if [ -z "$pr" ]; then
+            url=$(gh pr create --repo "$SRP_APP_REPO" --head "$BRANCH" --base "$SRP_APP_REF" --title "$title" --body "$body")
+          else
+            read -r number url old_title old_body <<< "$pr"
+            if [ "$(base64 -d <<< "$old_title")" != "$title" ] || [ "$(base64 -d <<< "$old_body")" != "$body" ]; then
+              gh pr edit "$number" --repo "$SRP_APP_REPO" --title "$title" --body "$body"
+            fi
+          fi
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Link the srp-app PR here
+        if: steps.push.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          URL: ${{ steps.pr.outputs.url }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          marker="<!-- deliver-srp-app -->"
+          body="$marker
+          srp-app PR for this definition: $URL (branch \`$BRANCH\`, last built from \`${SHA:0:7}\`)."
+          # One line per marked comment: id, then the body in base64.
+          found=$(gh api --paginate "repos/$REPOSITORY/issues/$NUMBER/comments" \
+            --jq ".[] | select(.body | startswith(\"$marker\")) | \"\(.id) \(.body | @base64)\"")
+          if [ -z "$found" ]; then
+            gh api "repos/$REPOSITORY/issues/$NUMBER/comments" -f body="$body" --silent
+          else
+            read -r id old_body <<< "$found"
+            if [ "$(base64 -d <<< "$old_body")" != "$body" ]; then
+              gh api --method PATCH "repos/$REPOSITORY/issues/comments/$id" -f body="$body" --silent
+            fi
+          fi
